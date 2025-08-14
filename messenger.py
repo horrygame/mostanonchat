@@ -3,7 +3,6 @@ import socket
 import threading
 import os
 import sys
-import time
 
 # ------------------------- Общие функции -------------------------
 
@@ -11,14 +10,36 @@ def clear_screen():
     """Очистка экрана в зависимости от ОС"""
     os.system('cls' if os.name == 'nt' else 'clear')
 
-# ------------------------- Серверная часть -------------------------
+# ------------------------- Серверная часть (с поддержкой Render) -------------------------
 
 def start_server(host, port):
-    """Запуск сервера мессенджера"""
+    """Запуск сервера с поддержкой HTTP health check"""
+    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_socket.bind((host, port))
+    server_socket.listen(10)
+    
+    print(f"════════════════════════════════════════")
+    print(f"🚀 Сервер запущен на {host}:{port}")
+    print(f"════════════════════════════════════════")
+    print("Ожидание подключений... (Ctrl+C для выхода)")
+
     clients = {}
     
-    def handle_client(client_socket, address):
-        nickname = client_socket.recv(1024).decode()
+    def broadcast(message, sender=None, nickname=""):
+        if nickname:
+            formatted_msg = f"[{nickname}] {message.decode()}".encode()
+        else:
+            formatted_msg = message
+            
+        for client in list(clients.keys()):
+            if client != sender:
+                try:
+                    client.send(formatted_msg)
+                except:
+                    pass
+
+    def handle_client(client_socket, address, nickname):
         clients[client_socket] = nickname
         print(f"[+] {nickname} подключился ({address[0]})")
         broadcast(f"{nickname} вошёл в чат!".encode(), sender=None)
@@ -35,42 +56,49 @@ def start_server(host, port):
         del clients[client_socket]
         client_socket.close()
         broadcast(f"{nickname} покинул чат.".encode(), sender=None)
+        print(f"[-] {nickname} отключился")
 
-    def broadcast(message, sender=None, nickname=""):
-        """Отправка сообщения всем клиентам"""
-        if nickname:
-            formatted_msg = f"[{nickname}] {message.decode()}".encode()
-        else:
-            formatted_msg = message
-            
-        for client in list(clients.keys()):
-            if client != sender:
-                try:
-                    client.send(formatted_msg)
-                except:
-                    pass
-
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.bind((host, port))
-    server.listen(10)
-    
-    print(f"════════════════════════════════════════")
-    print(f"🚀 Сервер запущен на {host}:{port}")
-    print(f"════════════════════════════════════════")
-    print("Ожидание подключений... (Ctrl+C для выхода)")
-    
     try:
         while True:
-            client_socket, address = server.accept()
+            client_socket, address = server_socket.accept()
+            
+            # Проверяем, является ли подключение HTTP health check
+            try:
+                data = client_socket.recv(1024, socket.MSG_PEEK)
+                if data and data.startswith(b'GET'):
+                    # Это HTTP-запрос от Render
+                    request = client_socket.recv(1024)
+                    response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nMessenger Server is Running"
+                    client_socket.send(response)
+                    client_socket.close()
+                    continue
+            except:
+                pass
+            
+            # Если не HTTP, то это клиент мессенджера
+            try:
+                nickname = client_socket.recv(1024).decode().strip()
+                if not nickname:
+                    client_socket.close()
+                    continue
+            except:
+                client_socket.close()
+                continue
+                
+            # Запускаем обработчик клиента
             thread = threading.Thread(
-                target=handle_client, 
-                args=(client_socket, address),
+                target=handle_client,
+                args=(client_socket, address, nickname),
                 daemon=True
             )
             thread.start()
+            
     except KeyboardInterrupt:
         print("\nСервер остановлен")
-        server.close()
+        server_socket.close()
+    except Exception as e:
+        print(f"Ошибка сервера: {e}")
+        server_socket.close()
 
 # ------------------------- Клиентская часть -------------------------
 
@@ -128,15 +156,21 @@ if __name__ == "__main__":
     parser.add_argument('--server', action='store_true', help='Run in server mode')
     parser.add_argument('--client', action='store_true', help='Run in client mode')
     parser.add_argument('--host', type=str, default='0.0.0.0', help='Server host (default: 0.0.0.0)')
-    parser.add_argument('--port', type=int, default=65432, help='Server port (default: 65432)')
+    parser.add_argument('--port', type=int, default=0, help='Server port (default: 0 - use PORT env or 65432)')
     
     args = parser.parse_args()
     
+    # Определяем порт для сервера
+    if args.port == 0:
+        server_port = int(os.environ.get('PORT', 65432))
+    else:
+        server_port = args.port
+    
     if args.server:
-        start_server(args.host, args.port)
+        start_server(args.host, server_port)
     elif args.client:
         server_host = input("Введите IP сервера: ") if not args.host else args.host
-        server_port = int(input("Введите порт сервера: ")) if not args.port else args.port
+        server_port = int(input("Введите порт сервера: ")) if args.port == 0 else args.port
         start_client(server_host, server_port)
     else:
         print("Выберите режим запуска:")
